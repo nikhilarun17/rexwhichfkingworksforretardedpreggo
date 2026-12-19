@@ -37,7 +37,7 @@ Settings {
     property string fadeInactivePanes: "surface"      // off, surface, content, both
     property real inactivePaneFadeStrength: 0.35      // how far an unfocused pane fades, 0..1
     property bool usesInactivePaneStylesInInactiveWindows: true
-    property bool focusFollowsMouse: false
+    property bool focusFollowsMouse: true   // on: several people share tabs; hover picks your pane
     property string floatingTaskbarCorner: "bottom-right" // top-left, top-right, bottom-left, bottom-right
 
     // Themes. Ignored outside native Omarchy installs.
