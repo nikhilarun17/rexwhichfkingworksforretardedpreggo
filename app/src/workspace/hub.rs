@@ -980,7 +980,9 @@ impl State {
         self.attached.clear();
         for attached in boot["attached_sessions"].as_array().into_iter().flatten() {
             if let Some(id) = attached["session"]["session_id"].as_str() {
-                self.views.insert(id.to_string(), attached["view"].clone());
+                // Our own focus survives a reconnect (see localize_view).
+                let view = self.localize_view(id, attached["view"].clone());
+                self.views.insert(id.to_string(), view);
                 self.attached.insert(id.to_string());
             }
         }
