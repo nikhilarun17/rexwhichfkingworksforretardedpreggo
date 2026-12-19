@@ -816,6 +816,16 @@ struct State {
     theme: Option<Value>,
     /// Every terminal block in any attached session, to notice ones that go.
     known: HashSet<String>,
+    /// Focus kept by this client alone (see `local_focus_enabled`): each
+    /// tab's focused pane, and each session's active tab.
+    local_focus: HashMap<String, String>,
+    local_active: HashMap<String, String>,
+    /// What Rex said last, to tell its changes apart from repeats.
+    server_focus: HashMap<String, String>,
+    server_active: HashMap<String, String>,
+    /// Until when Rex's focus changes in a session are ours to follow: just
+    /// after an action of ours that Rex resolves (a split, a close, a new tab).
+    follow_until: HashMap<String, Instant>,
     /// This host's task, for streams to report back to.
     inbox: mpsc::UnboundedSender<HostInput>,
     opened: SharedOpened,
@@ -1028,6 +1038,30 @@ fn order_from(list: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Each person keeps their own focus. Rex has one focused pane per tab and
+/// one active tab per session, shared by every client, and routes typing to
+/// that pane; so two people in one tab would type into each other's panes.
+/// With this on, focus lives in this client: clicks and hovers move it here
+/// only, keys are sent to the pane they were typed in, and other clients'
+/// focus changes don't move ours. REX_COMMUNITY_SHARED_FOCUS=1 turns it off.
+fn local_focus_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("REX_COMMUNITY_SHARED_FOCUS").map_or(true, |v| v.is_empty() || v == "0"))
+}
+
+/// Every pane in a tab, across its layers.
+fn window_block_ids(window: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for layer in window["layers"].as_array().into_iter().flatten() {
+        for b in layer["blocks"].as_array().into_iter().flatten() {
+            if let Some(id) = b["block_id"].as_str() {
+                out.push(id.to_string());
+            }
+        }
+    }
+    out
+}
+
 impl State {
     fn view(&self) -> &Value {
         self.views.get(&self.current).unwrap_or(&Value::Null)
@@ -1234,12 +1268,78 @@ impl State {
     /// is destroyed rather than left in the sidebar empty. Only a session
     /// seen with tabs counts: one that never had any is left alone.
     fn replace_view(&mut self, session: &str, view: Value) {
+        let view = self.localize_view(session, view);
         let had_tabs = self.views.get(session).is_some_and(|v| window_count(v) > 0);
         let emptied = had_tabs && window_count(&view) == 0;
         self.views.insert(session.to_string(), view);
         if emptied {
             // Another client may get there first; its not_found is harmless.
             self.control.send("session.destroy", json!({"session_id": session}));
+        }
+    }
+
+    /// Rex's view with this client's own focus in it (see
+    /// `local_focus_enabled`). Ours stays while its pane or tab exists,
+    /// unless Rex moved focus just after an action of ours.
+    fn localize_view(&mut self, session: &str, mut view: Value) -> Value {
+        if !local_focus_enabled() {
+            return view;
+        }
+        let following = self.follow_until.get(session).is_some_and(|t| Instant::now() < *t);
+        let tabs: Vec<String> = view["windows"]
+            .as_array()
+            .map(|ws| ws.iter().filter_map(|w| w["window_id"].as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        if let Some(srv) = view["active_window_id"].as_str().map(str::to_string) {
+            let changed = self.server_active.get(session) != Some(&srv);
+            self.server_active.insert(session.to_string(), srv.clone());
+            match self.local_active.get(session).filter(|w| tabs.contains(*w)).cloned() {
+                Some(w) if !(following && changed) => view["active_window_id"] = json!(w),
+                _ => {
+                    self.local_active.insert(session.to_string(), srv);
+                }
+            }
+        }
+        for w in view["windows"].as_array_mut().into_iter().flatten() {
+            let Some(id) = w["window_id"].as_str().map(str::to_string) else { continue };
+            let panes = window_block_ids(w);
+            let srv = w["focused_block_id"].as_str().map(str::to_string);
+            let changed = srv.is_some() && self.server_focus.get(&id) != srv.as_ref();
+            if let Some(b) = &srv {
+                self.server_focus.insert(id.clone(), b.clone());
+            }
+            match self.local_focus.get(&id).filter(|b| panes.contains(*b)).cloned() {
+                Some(b) if !(following && changed) => w["focused_block_id"] = json!(b),
+                _ => match srv {
+                    Some(b) => {
+                        self.local_focus.insert(id, b);
+                    }
+                    None => {
+                        self.local_focus.remove(&id);
+                    }
+                },
+            }
+        }
+        view
+    }
+
+    /// Focus a pane for this client only: its tab becomes our active one.
+    fn focus_locally(&mut self, session: &str, block: &str) {
+        let Some(view) = self.views.get_mut(session) else { return };
+        let Some(windows) = view["windows"].as_array_mut() else { return };
+        let mut tab = None;
+        for w in windows.iter_mut() {
+            if window_block_ids(w).iter().any(|b| b == block) {
+                w["focused_block_id"] = json!(block);
+                tab = w["window_id"].as_str().map(str::to_string);
+            }
+        }
+        let Some(tab) = tab else { return };
+        view["active_window_id"] = json!(tab);
+        self.local_focus.insert(tab.clone(), block.to_string());
+        self.local_active.insert(session.to_string(), tab);
+        if session == self.current {
+            self.publish_view();
         }
     }
 
@@ -1525,14 +1625,29 @@ impl State {
                         json!({"session_id": s, "layer_id": layer["layer_id"], "state": "normal"}),
                     );
                 }
-                self.control.send("session.focus_block", json!({"session_id": s, "block_id": block}));
+                if local_focus_enabled() {
+                    self.focus_locally(&s, &block);
+                } else {
+                    self.control.send("session.focus_block", json!({"session_id": s, "block_id": block}));
+                }
             }
             Command::FocusWindow(session, window) => {
                 if !session.is_empty() && session != self.current {
                     self.switch_to(&session).await?;
                 }
-                self.control
-                    .send("session.focus_window", json!({"session_id": self.current, "window_id": window}));
+                if local_focus_enabled() {
+                    let s = self.current.clone();
+                    if let Some(view) = self.views.get_mut(&s)
+                        && window_of(view, &window).is_some()
+                    {
+                        view["active_window_id"] = json!(window);
+                        self.local_active.insert(s, window);
+                        self.publish_view();
+                    }
+                } else {
+                    self.control
+                        .send("session.focus_window", json!({"session_id": self.current, "window_id": window}));
+                }
             }
             Command::SwitchSession(id) => {
                 if id != self.current {
@@ -1546,7 +1661,11 @@ impl State {
                 // (a split, a directional move, a click) lands first, so the
                 // key follows it instead of reaching the pane being left.
                 let s = session_of(self, &block);
-                self.control.send("client.key", json!({"session_id": s, "key": key}));
+                if local_focus_enabled() {
+                    self.control.send("client.key", json!({"session_id": s, "block_id": block, "key": key}));
+                } else {
+                    self.control.send("client.key", json!({"session_id": s, "key": key}));
+                }
             }
             Command::WriteBlock(block, text) => {
                 let s = session_of(self, &block);
@@ -1561,7 +1680,11 @@ impl State {
                 let s = session_of(self, &block);
                 let key = json!({"key": "unidentified", "mods": "", "consumed_mods": "", "text": text,
                                  "unshifted_codepoint": 0, "composing": false, "action": "press"});
-                self.control.send("client.key", json!({"session_id": s, "key": key}));
+                if local_focus_enabled() {
+                    self.control.send("client.key", json!({"session_id": s, "block_id": block, "key": key}));
+                } else {
+                    self.control.send("client.key", json!({"session_id": s, "key": key}));
+                }
             }
             Command::PasteTyped(block, text) => {
                 // block.event needs a block, so ask Rex which pane has focus
@@ -1808,6 +1931,9 @@ impl State {
             .or_else(|| args["block_id"].as_str().and_then(|b| self.session_of(b)))
             .or_else(|| args["window_id"].as_str().and_then(|w| self.session_of_window(w)))
             .unwrap_or_else(|| self.current.clone());
+        if local_focus_enabled() {
+            self.follow_until.insert(s.clone(), Instant::now() + Duration::from_secs(2));
+        }
         // The pane the request names: its block, else the focused pane of the
         // tab it names. A pane action on a named tab acts in that tab, never
         // in whichever tab happens to be active.

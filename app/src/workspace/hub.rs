@@ -948,6 +948,11 @@ impl State {
             sizes: HashMap::new(),
             theme: None,
             known: HashSet::new(),
+            local_focus: HashMap::new(),
+            local_active: HashMap::new(),
+            server_focus: HashMap::new(),
+            server_active: HashMap::new(),
+            follow_until: HashMap::new(),
             inbox,
             opened,
         }
