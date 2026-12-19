@@ -1683,7 +1683,8 @@ Window {
         model: 9
         delegate: Item {
             required property int index
-            Shortcut { context: Qt.ApplicationShortcut; sequence: "Alt+" + (index + 1); enabled: !root.shortcutsOff && !root.chordClaimed(sequence); onActivated: root.run("client.tab.goto", { index: index + 1 }) }
+            // Alt+1–4 go to the terminal (the rover panes bind them to stopall/recall/runall/clear).
+            Shortcut { context: Qt.ApplicationShortcut; sequence: "Alt+" + (index + 1); enabled: index >= 4 && !root.shortcutsOff && !root.chordClaimed(sequence); onActivated: root.run("client.tab.goto", { index: index + 1 }) }
             Shortcut {
                 context: Qt.ApplicationShortcut
                 sequence: "Alt+Shift+" + (index + 1)

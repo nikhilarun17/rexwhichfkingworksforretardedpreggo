@@ -103,7 +103,7 @@ Flickable {
         };
         for (const a of Actions.list)
             add(a.category, a.name, a.title.replace(/…$/, ""), a.keys || "", true);
-        add("Tab", "", "Go to Tab 1–9", "Alt+1–9", false);
+        add("Tab", "", "Go to Tab 5–9", "Alt+5–9", false);
         add("Session", "", "Go to Session 1–9", "Alt+Shift+1–9", false);
         add("Pane", "", "Paste Primary Selection", "Shift+Insert", false);
         add("Leader", "client.leader", "Leader Key", "Ctrl+Space", true);
