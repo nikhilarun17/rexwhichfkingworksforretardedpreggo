@@ -1336,6 +1336,11 @@ impl State {
         }
         let Some(tab) = tab else { return };
         view["active_window_id"] = json!(tab);
+        // Rex still hears which tab we're on, for tools that act on the
+        // shown tab (rex-keys' Alt+1–4); other clients ignore it.
+        if self.server_active.get(session) != Some(&tab) {
+            self.control.send("session.focus_window", json!({"session_id": session, "window_id": tab}));
+        }
         self.local_focus.insert(tab.clone(), block.to_string());
         self.local_active.insert(session.to_string(), tab);
         if session == self.current {
@@ -1641,6 +1646,9 @@ impl State {
                         && window_of(view, &window).is_some()
                     {
                         view["active_window_id"] = json!(window);
+                        // See focus_locally: Rex hears our tab, others ignore it.
+                        self.control
+                            .send("session.focus_window", json!({"session_id": s, "window_id": window}));
                         self.local_active.insert(s, window);
                         self.publish_view();
                     }
