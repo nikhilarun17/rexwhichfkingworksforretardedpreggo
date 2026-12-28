@@ -158,6 +158,10 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "addressLooksOpen"]
         fn address_looks_open(&self, address: &QString) -> bool;
+        /// The address to save for what was typed: `user@host` becomes ssh://.
+        #[qinvokable]
+        #[cxx_name = "typedAddress"]
+        fn typed_address(&self, text: &QString) -> QString;
         /// Short default host name guessed from an address string.
         #[qinvokable]
         #[cxx_name = "guessHostName"]
@@ -470,6 +474,9 @@ impl qobject::Workspace {
     }
     pub fn address_looks_open(&self, address: &QString) -> bool {
         Endpoint::address_looks_open(&address.to_string())
+    }
+    pub fn typed_address(&self, text: &QString) -> QString {
+        QString::from(&Endpoint::typed_address(&text.to_string()))
     }
     pub fn guess_host_name(&self, address: &QString) -> QString {
         QString::from(&Endpoint::guess_name(&address.to_string()))

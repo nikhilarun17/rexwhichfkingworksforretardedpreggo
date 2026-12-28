@@ -194,6 +194,18 @@ impl Endpoint {
         ])
     }
 
+    /// What someone typed into the host field, as the address to save. A bare
+    /// `USER@HOST[:PORT]` means ssh there, as it does everywhere else, though
+    /// `parse` (like `rex -S`) reads it as an account on a web server. Rex's
+    /// own port stays a web address. Anything else comes back trimmed.
+    pub fn typed_address(text: &str) -> String {
+        let a = text.trim();
+        if a.contains("://") || a.starts_with('/') || !a.contains('@') || a.ends_with(":7297") {
+            return a.to_string();
+        }
+        parse_ssh(a).map_or_else(|_| a.to_string(), |ep| ep.address())
+    }
+
     /// A short form for showing to people.
     pub fn display(&self) -> String {
         match self {
@@ -295,9 +307,14 @@ impl Endpoint {
     /// Open a WebSocket to `path` (such as `/api/control`) asking for
     /// `subprotocol`.
     pub(crate) async fn websocket(&self, path: &str, subprotocol: &'static str) -> Result<WebSocketStream<BoxIo>> {
+        let mut ssh_log = None;
         let (io, url, account): (BoxIo, String, Option<String>) = match self {
             Endpoint::Unix(socket) => (Box::new(UnixStream::connect(socket).await?), format!("ws://localhost{path}"), None),
-            Endpoint::Ssh { .. } => (Box::new(self.ssh_stdio().await?), format!("ws://localhost{path}"), None),
+            Endpoint::Ssh { .. } => {
+                let io = self.ssh_stdio().await?;
+                ssh_log = Some(io.log.clone());
+                (Box::new(io), format!("ws://localhost{path}"), None)
+            }
             Endpoint::Web { base } => {
                 let (tls, rest) = match base.strip_prefix("https://") {
                     Some(h) => (true, h),
@@ -328,8 +345,21 @@ impl Endpoint {
             }
         };
         let request = request(&url, subprotocol, account.as_deref())?;
-        let (ws, _) = tokio_tungstenite::client_async(request, io).await?;
-        Ok(ws)
+        match tokio_tungstenite::client_async(request, io).await {
+            Ok((ws, _)) => Ok(ws),
+            Err(e) => {
+                // ssh's own complaint says more than a handshake cut short.
+                if let (Some(log), Endpoint::Ssh { target, port, .. }) = (ssh_log, self) {
+                    // A shared master can hold stderr open, so don't wait for its end.
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    let text = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+                    if let Some(why) = explain_ssh_failure(&text, target, *port) {
+                        return Err(Error::Protocol(why));
+                    }
+                }
+                Err(e.into())
+            }
+        }
     }
 
     async fn ssh_stdio(&self) -> Result<ChildIo> {
@@ -342,8 +372,7 @@ impl Endpoint {
         }
         let ssh = std::env::var("REX_COMMUNITY_SSH").unwrap_or_else(|_| "ssh".into());
         let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-        let control_dir = PathBuf::from(runtime).join("rex-community");
-        let _ = std::fs::create_dir_all(&control_dir);
+        let _ = std::fs::create_dir_all(PathBuf::from(&runtime).join("rex-community"));
         let mut cmd = Command::new(ssh);
         let agent = ssh_agent_config().lock().unwrap().clone();
         match agent.mode.as_str() {
@@ -362,10 +391,18 @@ impl Endpoint {
         }
         cmd.arg("-T")
             .args(["-o", "BatchMode=yes"])
-            .args(["-o", "ServerAliveInterval=15"])
-            .args(["-o", "ControlMaster=auto"])
-            .args(["-o", "ControlPersist=60"])
-            .args(["-o", &format!("ControlPath={}/ssh-%C", control_dir.display())]);
+            .args(["-o", "ServerAliveInterval=15"]);
+        match control_path(&runtime) {
+            Some(path) => {
+                cmd.args(["-o", "ControlMaster=auto"])
+                    .args(["-o", "ControlPersist=60"])
+                    .args(["-o", &format!("ControlPath={path}")]);
+            }
+            // Works all the same, with a login per connection.
+            None => {
+                cmd.args(["-o", "ControlMaster=no"]).args(["-o", "ControlPath=none"]);
+            }
+        }
         if let Some(p) = port {
             if *p == 0 {
                 return Err(Error::Protocol("bad port 0".into()));
@@ -383,9 +420,44 @@ impl Endpoint {
         let mut child = cmd.spawn().map_err(|e| Error::Protocol(format!("couldn't run ssh: {e}")))?;
         let stdin = child.stdin.take().ok_or_else(|| Error::Protocol("ssh stdin".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| Error::Protocol("ssh stdout".into()))?;
-        let stderr = child.stderr.take();
-        Ok(ChildIo { child, stdin, stdout, stderr })
+        let log = SshLog::default();
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(drain_stderr(stderr, log.clone()));
+        }
+        Ok(ChildIo { child, stdin, stdout, log })
     }
+}
+
+/// Where ssh keeps the socket of its shared connection, or `None` when no
+/// place is short enough. A Unix socket path holds at most 107 bytes, `%C`
+/// becomes 40, and ssh adds 17 more while it creates the socket. A snap's
+/// longer runtime directory only fits without the subdirectory.
+fn control_path(runtime: &str) -> Option<String> {
+    [format!("{runtime}/rex-community/ssh-%C"), format!("{runtime}/rc-%C")]
+        .into_iter()
+        .find(|p| p.len() - "%C".len() + 40 + 17 <= 107)
+}
+
+/// A message for people from what ssh wrote to stderr before it gave up.
+fn explain_ssh_failure(log: &str, target: &str, port: Option<u16>) -> Option<String> {
+    let port = port.map(|p| format!("-p {p} ")).unwrap_or_default();
+    if log.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+        return Some(format!(
+            "The host key of {target} has changed since you last connected. Run `ssh {port}{target}` in a terminal for details."
+        ));
+    }
+    if log.contains("Host key verification failed") {
+        return Some(format!("{target} isn't a known host yet. Run `ssh {port}{target}` once in a terminal to trust it."));
+    }
+    if log.contains("Permission denied (") {
+        return Some(format!(
+            "{target} refused the login. Rex needs an SSH key, not a password: run `ssh-copy-id {port}{target}` in a terminal."
+        ));
+    }
+    if log.contains(".local/bin/rex") && log.contains("not found") {
+        return Some(format!("Logged in to {target}, but Rex isn't installed there."));
+    }
+    log.lines().map(str::trim).rfind(|l| !l.is_empty()).map(str::to_string)
 }
 
 /// The command ssh runs on the far side. ssh joins its arguments into one
@@ -845,24 +917,30 @@ pub(crate) struct ChildIo {
     child: Child,
     stdin: ChildStdin,
     stdout: ChildStdout,
-    stderr: Option<tokio::process::ChildStderr>,
+    log: SshLog,
 }
 
-impl ChildIo {
-    /// Forward ssh's own complaints (host key, auth) to our stderr.
-    fn drain_stderr(&mut self) {
-        if let Some(mut err) = self.stderr.take() {
-            tokio::spawn(async move {
-                let mut sink = tokio::io::stderr();
-                let _ = tokio::io::copy(&mut err, &mut sink).await;
-            });
+/// The start of what ssh wrote to stderr.
+type SshLog = std::sync::Arc<Mutex<Vec<u8>>>;
+
+/// Forward ssh's own complaints (host key, auth) to our stderr, keeping the
+/// first few KB to explain a failed connection.
+async fn drain_stderr(mut err: tokio::process::ChildStderr, log: SshLog) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut sink = tokio::io::stderr();
+    let mut buf = [0u8; 1024];
+    while let Ok(n @ 1..) = err.read(&mut buf).await {
+        {
+            let mut log = log.lock().unwrap();
+            let room = 8192usize.saturating_sub(log.len());
+            log.extend_from_slice(&buf[..n.min(room)]);
         }
+        let _ = sink.write_all(&buf[..n]).await;
     }
 }
 
 impl AsyncRead for ChildIo {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        self.drain_stderr();
         Pin::new(&mut self.stdout).poll_read(cx, buf)
     }
 }
@@ -899,6 +977,45 @@ mod tests {
         }]);
         assert_eq!(Endpoint::parse("studio:7297").unwrap().len(), 2);
         assert_eq!(Endpoint::parse("studio").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn typed_user_at_host_means_ssh() {
+        for (typed, saved) in [
+            ("nano@10.42.0.239", "ssh://nano@10.42.0.239"),
+            (" nano@192.168.100.200 ", "ssh://nano@192.168.100.200"),
+            ("nano@nano.local", "ssh://nano@nano.local"),
+            ("nano@192.168.100.200:2222", "ssh://nano@192.168.100.200:2222"),
+            ("nano@[2001:db8::1]", "ssh://nano@[2001:db8::1]"),
+            // Not ssh, or not valid: left alone.
+            ("nano@studio:7297", "nano@studio:7297"),
+            ("https://nano@studio", "https://nano@studio"),
+            ("ssh://nano@box", "ssh://nano@box"),
+            ("10.42.0.239", "10.42.0.239"),
+            ("studio:7297", "studio:7297"),
+            ("/tmp/a@b.sock", "/tmp/a@b.sock"),
+            ("nano@", "nano@"),
+            ("nano@-oProxyCommand=x", "nano@-oProxyCommand=x"),
+        ] {
+            assert_eq!(Endpoint::typed_address(typed), saved, "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn control_path_fits_a_unix_socket() {
+        assert_eq!(control_path("/run/user/1000").unwrap(), "/run/user/1000/rex-community/ssh-%C");
+        assert_eq!(control_path("/run/user/1000/snap.rex-community").unwrap(), "/run/user/1000/snap.rex-community/rc-%C");
+        assert_eq!(control_path(&"/x".repeat(40)), None);
+    }
+
+    #[test]
+    fn explains_ssh_failures() {
+        let why = |log: &str| explain_ssh_failure(log, "me@box", Some(2222)).unwrap();
+        assert!(why("Host key verification failed.\r\n").contains("`ssh -p 2222 me@box`"));
+        assert!(why("me@box: Permission denied (publickey,password).").contains("ssh-copy-id"));
+        assert!(why("sh: 1: exec: /home/me/.local/bin/rex: not found").contains("isn't installed"));
+        assert_eq!(why("ssh: connect to host box port 22: No route to host\r\n"), "ssh: connect to host box port 22: No route to host");
+        assert_eq!(explain_ssh_failure("\n", "me@box", None), None);
     }
 
     #[test]

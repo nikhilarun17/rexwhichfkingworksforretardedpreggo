@@ -30,7 +30,8 @@ Item {
         record = rec || null;
         const r = record && record.record ? record.record : record;
         nameField.text = r && r.label ? r.label : "";
-        addressField.text = r && r.endpoints && r.endpoints.length ? r.endpoints[0] : "";
+        savedAddress = r && r.endpoints && r.endpoints.length ? r.endpoints[0] : "";
+        addressField.text = savedAddress;
         checkState = "";
         checkText = "";
         probedHostId = "";
@@ -52,20 +53,28 @@ Item {
     onCheckTextChanged: if (checkText) Qt.callLater(revealResult)
     onSaveErrorChanged: if (saveError) Qt.callLater(revealResult)
 
+    // The address the field stands for: a typed user@host means ssh. A saved
+    // address that wasn't touched stays as it is.
+    property string savedAddress: ""
+    readonly property string address: {
+        const text = addressField.text.trim();
+        return text === savedAddress ? text : Workspace.typedAddress(text);
+    }
+
     // A name from the address when none is given: the host part, short.
     function guessName(address) { return Workspace.guessHostName(address); }
 
     // Plain HTTP to a public address lets anyone in, as Rex warns.
-    readonly property bool looksOpen: Workspace.addressLooksOpen(addressField.text)
+    readonly property bool looksOpen: Workspace.addressLooksOpen(address)
 
     function check() {
-        const address = addressField.text.trim();
+        const address = sheet.address;
         if (!address || saving) return;
         const seq = ++probeSeq;
         checkState = "checking";
         checkText = "Reaching " + address + "…";
         Remote.probe(address, (ok, result) => {
-            if (seq !== probeSeq || !open || addressField.text.trim() !== address) return;
+            if (seq !== probeSeq || !open || sheet.address !== address) return;
             if (ok) {
                 checkState = "ok";
                 const st = result.status || {};
@@ -83,7 +92,7 @@ Item {
     }
 
     function save() {
-        const address = addressField.text.trim();
+        const address = sheet.address;
         if (!address || saving) return;
         const label = nameField.text.trim() || guessName(address);
         const seq = ++saveSeq;
@@ -93,7 +102,7 @@ Item {
             if (seq !== saveSeq || !open) return;
             saving = false;
             if (ok) {
-                if (addressField.text.trim() === address && (nameField.text.trim() || guessName(address)) === label)
+                if (sheet.address === address && (nameField.text.trim() || guessName(address)) === label)
                     hide();
             } else {
                 saveError = Remote.errorText(result);
@@ -256,7 +265,7 @@ Item {
                     id: addressField
                     width: parent.width
                     readOnly: sheet.saving
-                    placeholder: "studio.tail1234.ts.net, ssh://me@box, host:7297"
+                    placeholder: "me@192.168.1.20, studio.tail1234.ts.net, host:7297"
                     onTextChanged: { sheet.probeSeq++; sheet.checkState = ""; sheet.checkText = ""; sheet.probedHostId = ""; sheet.saveError = ""; }
                     onAccepted: sheet.checkState === "ok" ? sheet.save() : sheet.check()
                     KeyNavigation.tab: nameField.input
@@ -264,7 +273,7 @@ Item {
                 Text {
                     width: parent.width
                     wrapMode: Text.WordWrap
-                    text: "Enter an HTTP or HTTPS URL, an ssh:// address, a bare hostname and port, or an absolute socket path."
+                    text: "Enter user@host to connect over SSH, an HTTP or HTTPS URL, a bare hostname and port, or an absolute socket path."
                     color: Style.t.textSecondary
                     font.family: Style.uiFont
                     font.pixelSize: 11
@@ -280,7 +289,7 @@ Item {
                     id: nameField
                     width: parent.width
                     readOnly: sheet.saving
-                    placeholder: (addressField.text.trim() ? sheet.guessName(addressField.text) : "") || "studio"
+                    placeholder: (addressField.text.trim() ? sheet.guessName(sheet.address) : "") || "studio"
                     onAccepted: sheet.save()
                     KeyNavigation.tab: addressField.input
                 }
