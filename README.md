@@ -16,6 +16,24 @@ Unofficial Linux client for [Rex](https://www.superlogical.com/rex/docs/), until
 
 ## Installing
 
+### This fork's build (Ubuntu, Arch)
+
+Each person keeps their own focused pane and tab, and `user@host` connects over SSH.
+
+New to Rex, nothing installed yet:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/nikhilarun17/rexwhichfkingworksforretardedpreggo/main/install/install.sh && bash install.sh
+```
+
+Already have Rex Community, from the store or an earlier setup script (also how you update later):
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/nikhilarun17/rexwhichfkingworksforretardedpreggo/main/install/update.sh && bash update.sh
+```
+
+Add `user@host` at the end of either one to also set up passwordless SSH to that machine. The rest of this section is about the original project's builds.
+
 Rex Community Client is a client only and needs a Rex server, either on this machine or on a remote host.
 
 ### Rex server
