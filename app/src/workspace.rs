@@ -831,8 +831,11 @@ struct State {
     server_focus: HashMap<String, String>,
     server_active: HashMap<String, String>,
     /// Until when Rex's focus changes in a session are ours to follow: just
-    /// after an action of ours that Rex resolves (a split, a close, a new tab).
+    /// after an init.lua action, whose moves only Rex knows.
     follow_until: HashMap<String, Instant>,
+    /// The panes an action just moved focus from, the one it moved to, and
+    /// when: keys typed before the window shows the move still name the old.
+    moved: Option<(Vec<String>, String, Instant)>,
     /// This host's task, for streams to report back to.
     inbox: mpsc::UnboundedSender<HostInput>,
     opened: SharedOpened,
@@ -1069,6 +1072,22 @@ fn window_block_ids(window: &Value) -> Vec<String> {
     out
 }
 
+/// Whether a pane can be seen in its tab: not minimized, nor behind a zoom.
+fn pane_shows(window: &Value, block: &str) -> bool {
+    let holds = |l: &&Value| l["blocks"].as_array().into_iter().flatten().any(|b| b["block_id"] == block);
+    let Some(layer) = window["layers"].as_array().into_iter().flatten().find(holds) else { return false };
+    if layer["state"] == "minimized" {
+        return false;
+    }
+    let tiled_zoom = window["tiled_zoomed_block_id"].as_str();
+    match window["zoomed_block_id"].as_str() {
+        // A zoomed floating pane covers everything else.
+        Some(z) if Some(z) != tiled_zoom => z == block,
+        // A zoomed tiled pane covers the tiled ones; floating panes stay over it.
+        _ => layer["kind"] != "tiled" || tiled_zoom.is_none_or(|z| z == block),
+    }
+}
+
 impl State {
     fn view(&self) -> &Value {
         self.views.get(&self.current).unwrap_or(&Value::Null)
@@ -1287,7 +1306,8 @@ impl State {
 
     /// Rex's view with this client's own focus in it (see
     /// `local_focus_enabled`). Ours stays while its pane or tab exists,
-    /// unless Rex moved focus just after an action of ours.
+    /// unless Rex moved focus just after an init.lua action of ours. A pane
+    /// that can't be seen never has it: typing would go in blind.
     fn localize_view(&mut self, session: &str, mut view: Value) -> Value {
         if !local_focus_enabled() {
             return view;
@@ -1315,16 +1335,33 @@ impl State {
             if let Some(b) = &srv {
                 self.server_focus.insert(id.clone(), b.clone());
             }
-            match self.local_focus.get(&id).filter(|b| panes.contains(*b)).cloned() {
-                Some(b) if !(following && changed) => w["focused_block_id"] = json!(b),
-                _ => match srv {
-                    Some(b) => {
-                        self.local_focus.insert(id, b);
-                    }
-                    None => {
-                        self.local_focus.remove(&id);
-                    }
-                },
+            let ours = self.local_focus.get(&id).filter(|b| panes.contains(*b) && !(following && changed)).cloned();
+            if let Some(b) = ours.as_ref().filter(|b| pane_shows(w, b)) {
+                w["focused_block_id"] = json!(b);
+                continue;
+            }
+            let shown = srv
+                .filter(|b| pane_shows(w, b))
+                .or_else(|| panes.iter().find(|b| pane_shows(w, b)).cloned());
+            // Only behind someone's zoom: ours again once that ends.
+            let minimized = |b: &String| {
+                w["layers"].as_array().into_iter().flatten().any(|l| {
+                    l["state"] == "minimized"
+                        && l["blocks"].as_array().into_iter().flatten().any(|x| x["block_id"] == b.as_str())
+                })
+            };
+            let keep = ours.is_some_and(|b| !minimized(&b));
+            if let Some(b) = &shown {
+                w["focused_block_id"] = json!(b);
+            }
+            match shown {
+                _ if keep => {}
+                Some(b) => {
+                    self.local_focus.insert(id, b);
+                }
+                None => {
+                    self.local_focus.remove(&id);
+                }
             }
         }
         view
@@ -1353,6 +1390,48 @@ impl State {
         if session == self.current {
             self.publish_view();
         }
+    }
+
+    /// Show a tab for this client only.
+    fn show_tab_locally(&mut self, session: &str, window: &str) {
+        let Some(view) = self.views.get_mut(session) else { return };
+        if window_of(view, window).is_none() {
+            return;
+        }
+        view["active_window_id"] = json!(window);
+        // See focus_locally: Rex hears our tab, others ignore it.
+        self.control.send("session.focus_window", json!({"session_id": session, "window_id": window}));
+        self.local_active.insert(session.to_string(), window.to_string());
+        if session == self.current {
+            self.publish_view();
+        }
+    }
+
+    /// Take the focus Rex has now as ours, after a move it resolved for us.
+    async fn adopt_focus(&mut self, session: &str) -> rex_client::Result<()> {
+        let view = self.control.call("session.view", json!({"session_id": session})).await?;
+        let block = view["active_window_id"]
+            .as_str()
+            .and_then(|w| window_of(&view, w))
+            .and_then(|w| w["focused_block_id"].as_str().map(str::to_string));
+        self.refresh_view(session).await;
+        if let Some(block) = block {
+            self.focus_locally(session, &block);
+        }
+        Ok(())
+    }
+
+    /// Where input that names `block` belongs: the pane an action of ours
+    /// just moved focus to, while the window may still show the old one.
+    fn input_target(&mut self, block: String) -> String {
+        if let Some((from, to, at)) = &self.moved {
+            if at.elapsed() < Duration::from_secs(1) && from.contains(&block) {
+                return to.clone();
+            }
+            // The window caught up, or something else has the keyboard.
+            self.moved = None;
+        }
+        block
     }
 
     async fn refresh_order(&mut self) {
@@ -1624,18 +1703,19 @@ impl State {
         // one unless the block just moved.
         let session_of = |st: &State, block: &str| st.session_of(block).unwrap_or_else(|| st.current.clone());
         match cmd {
-            Command::Action(name, args) => self.action(&name, args).await?,
+            Command::Action(name, args) => self.action_then_type(&name, args).await?,
             Command::Claim(block) => self.reclaim(&block).await,
             Command::FocusBlock(block) => {
+                self.moved = None;
                 let s = session_of(self, &block);
                 if let Some((_, layer)) = self.views.get(&s).and_then(|v| layer_of(v, &block))
                     && layer["kind"] != "tiled"
                     && layer["state"] == "minimized"
                 {
-                    self.control.send(
-                        "session.set_layer_state",
-                        json!({"session_id": s, "layer_id": layer["layer_id"], "state": "normal"}),
-                    );
+                    let args = json!({"session_id": s, "layer_id": layer["layer_id"], "state": "normal", "focus": true});
+                    self.control.call("session.set_layer_state", args).await?;
+                    // Seen again before it can have the keyboard.
+                    self.refresh_view(&s).await;
                 }
                 if local_focus_enabled() {
                     self.focus_locally(&s, &block);
@@ -1644,21 +1724,13 @@ impl State {
                 }
             }
             Command::FocusWindow(session, window) => {
+                self.moved = None;
                 if !session.is_empty() && session != self.current {
                     self.switch_to(&session).await?;
                 }
                 if local_focus_enabled() {
                     let s = self.current.clone();
-                    if let Some(view) = self.views.get_mut(&s)
-                        && window_of(view, &window).is_some()
-                    {
-                        view["active_window_id"] = json!(window);
-                        // See focus_locally: Rex hears our tab, others ignore it.
-                        self.control
-                            .send("session.focus_window", json!({"session_id": s, "window_id": window}));
-                        self.local_active.insert(s, window);
-                        self.publish_view();
-                    }
+                    self.show_tab_locally(&s, &window);
                 } else {
                     self.control
                         .send("session.focus_window", json!({"session_id": self.current, "window_id": window}));
@@ -1670,6 +1742,7 @@ impl State {
                 }
             }
             Command::Key(block, key) => {
+                let block = self.input_target(block);
                 self.reclaim(&block).await;
                 // To the session's focused pane as Rex has it when the key
                 // arrives, not the pane named: a focus move sent just before
@@ -1689,6 +1762,7 @@ impl State {
                 self.control.send("client.key", json!({"session_id": s, "block_id": block, "key": key}));
             }
             Command::Write(block, text) => {
+                let block = self.input_target(block);
                 self.reclaim(&block).await;
                 // Committed input-method text goes down the same ordered path as
                 // keys, so it can't overtake (or be overtaken by) typing.
@@ -1900,7 +1974,7 @@ impl State {
             }
         }
         let outcome = if Self::runs_action(&name, &args) {
-            self.action(&name, args).await.map_err(|e| ("failed", e.to_string()))
+            self.action_then_type(&name, args).await.map_err(|e| ("failed", e.to_string()))
         } else {
             Err(("not_supported", format!("Rex Community Client has no action {name}")))
         };
@@ -1909,6 +1983,30 @@ impl State {
             Err((code, message)) => json!({"call_id": call_id, "error": {"code": code, "message": message}}),
         };
         self.control.send("client.reply", reply);
+    }
+
+    /// Run an action, and send what's typed right after it to the pane it
+    /// moved focus to (see `input_target`).
+    async fn action_then_type(&mut self, name: &str, args: Value) -> rex_client::Result<()> {
+        let session = self.current.clone();
+        let before = self.focused_block_in(&session);
+        let result = self.action(name, args).await;
+        let after = self.focused_block_in(&session);
+        if local_focus_enabled()
+            && self.current == session
+            && let (Some(from), Some(to)) = (before, after)
+            && from != to
+        {
+            // Two moves in a row: the window may still show the first pane.
+            let mut old = match self.moved.take() {
+                Some((old, t, at)) if t == from && at.elapsed() < Duration::from_secs(1) => old,
+                _ => Vec::new(),
+            };
+            old.retain(|b| *b != to);
+            old.push(from);
+            self.moved = Some((old, to, Instant::now()));
+        }
+        result
     }
 
     async fn action(&mut self, name: &str, args: Value) -> rex_client::Result<()> {
@@ -1929,12 +2027,21 @@ impl State {
         // session (a closed session reopened).
         if name == "client.undo_close" || name == "session.undo_close" {
             let back = self.control.call("client.undo_close", json!({})).await?;
-            if let Some(session) = back["session_id"].as_str().filter(|s| !s.is_empty() && *s != self.current) {
-                let session = session.to_string();
+            let session = back["session_id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&self.current).to_string();
+            let elsewhere = session != self.current;
+            if elsewhere {
                 self.switch_to(&session).await?;
+            }
+            if local_focus_enabled() {
+                self.refresh_view(&session).await;
                 if let Some(window) = back["window_id"].as_str() {
-                    self.control.send("session.focus_window", json!({"session_id": session, "window_id": window}));
+                    self.show_tab_locally(&session, window);
                 }
+                if let Some(block) = back["block_id"].as_str() {
+                    self.focus_locally(&session, block);
+                }
+            } else if elsewhere && let Some(window) = back["window_id"].as_str() {
+                self.control.send("session.focus_window", json!({"session_id": session, "window_id": window}));
             }
             return Ok(());
         }
@@ -1946,9 +2053,6 @@ impl State {
             .or_else(|| args["block_id"].as_str().and_then(|b| self.session_of(b)))
             .or_else(|| args["window_id"].as_str().and_then(|w| self.session_of_window(w)))
             .unwrap_or_else(|| self.current.clone());
-        if local_focus_enabled() {
-            self.follow_until.insert(s.clone(), Instant::now() + Duration::from_secs(2));
-        }
         // The pane the request names: its block, else the focused pane of the
         // tab it names. A pane action on a named tab acts in that tab, never
         // in whichever tab happens to be active.
@@ -2035,6 +2139,20 @@ impl State {
         // Set when the action's target doesn't exist, so a caller hears so
         // instead of a success that did nothing.
         let mut missing: Option<String> = None;
+        // What our own focus does once Rex has answered.
+        enum Then {
+            Stay,
+            /// To the first pane the request made.
+            Created,
+            /// To this pane.
+            Pane(String),
+            /// To this tab.
+            Tab(String),
+            /// To wherever Rex moved it.
+            Adopt,
+        }
+        let mut then = Then::Stay;
+        let local_focus = local_focus_enabled();
         // A split leaves each half at least this many cells, so repeated
         // splits can't shrink a pane past reading (12 columns, 4 rows). The
         // new pane brings its own padding and gap (about 3 columns), and
@@ -2072,6 +2190,9 @@ impl State {
                     if across { "narrow" } else { "short" }
                 )));
             }
+        }
+        if name.starts_with("pane.split") || matches!(name.as_str(), "client.tab.new" | "pane.new_floating") {
+            then = Then::Created;
         }
         match name.as_str() {
             "client.tab.new" => send("session.new_window", json!({"session_id": s, "layout": new_block, "focus": true})),
@@ -2122,7 +2243,10 @@ impl State {
                     send("block.close", json!({"session_id": s, "block_id": block, "undoable": true}));
                 }
             }
-            "pane.zoom" => send("session.zoom_block", json!({"session_id": s, "block_id": focused})),
+            "pane.zoom" => {
+                then = focused.clone().map_or(Then::Stay, Then::Pane);
+                send("session.zoom_block", json!({"session_id": s, "block_id": focused}));
+            }
             "pane.float" => {
                 // Float a tiled pane, or put a floating one back into the layout.
                 let view = self.views.get(&s).cloned().unwrap_or(Value::Null);
@@ -2169,6 +2293,9 @@ impl State {
                             .rev()
                             .find(|l| l["state"] == "minimized");
                         if let Some(layer) = minimized {
+                            if let Some(b) = layer["blocks"][0]["block_id"].as_str() {
+                                then = Then::Pane(b.to_string());
+                            }
                             send("session.set_layer_state", json!({"session_id": s, "layer_id": layer["layer_id"],
                                    "state": "normal", "focus": true}));
                         }
@@ -2208,8 +2335,10 @@ impl State {
             // in the same ordered batch, then move.
             // Waits for that focus, so a pane Rex refuses can't let the move
             // go ahead from wherever focus was.
+            // Our own pane counts as named: Rex's focus may be someone else's.
             "pane.focus.left" | "pane.focus.right" | "pane.focus.up" | "pane.focus.down" => {
-                if let Some(block) = &named {
+                then = Then::Adopt;
+                if let Some(block) = if local_focus { &focused } else { &named } {
                     c.call("session.focus_block", json!({"session_id": s, "block_id": block})).await?;
                 }
                 let dir = name.rsplit('.').next().unwrap_or("right");
@@ -2217,7 +2346,8 @@ impl State {
                 send("session.focus_direction", json!({"session_id": s, "direction": dir, "wrap": wrap}));
             }
             "pane.focus_next" | "pane.focus_previous" => {
-                if let Some(block) = &named {
+                then = Then::Adopt;
+                if let Some(block) = if local_focus { &focused } else { &named } {
                     c.call("session.focus_block", json!({"session_id": s, "block_id": block})).await?;
                 }
                 let method = if name == "pane.focus_next" { "session.focus_next_pane" } else { "session.focus_previous_pane" };
@@ -2253,9 +2383,10 @@ impl State {
                     }
                 }
             }
-            // From the named pane's or tab's tab when there is one, else the
-            // server moves from the active tab.
-            "client.tab.next" | "client.tab.previous" => match (args["block_id"].is_string()
+            // From the named pane's or tab's tab when there is one, or our own,
+            // else the server moves from the active tab.
+            "client.tab.next" | "client.tab.previous" => match (local_focus
+                || args["block_id"].is_string()
                 || args["window_id"].is_string())
             .then(|| active_window.clone())
             .flatten()
@@ -2265,7 +2396,11 @@ impl State {
                     if let Some(pos) = windows.iter().position(|w| w["window_id"] == from.as_str()) {
                         let n = windows.len();
                         let next = if name == "client.tab.next" { (pos + 1) % n } else { (pos + n - 1) % n };
-                        send("session.focus_window", json!({"session_id": s, "window_id": windows[next]["window_id"]}));
+                        if local_focus {
+                            then = Then::Tab(windows[next]["window_id"].as_str().unwrap_or_default().to_string());
+                        } else {
+                            send("session.focus_window", json!({"session_id": s, "window_id": windows[next]["window_id"]}));
+                        }
                     }
                 }
                 None => {
@@ -2292,6 +2427,9 @@ impl State {
                     windows.get((index.max(1) - 1) as usize)
                 };
                 match pick {
+                    Some(w) if local_focus => {
+                        then = Then::Tab(w["window_id"].as_str().unwrap_or_default().to_string());
+                    }
                     Some(w) => send("session.focus_window", json!({"session_id": s, "window_id": w["window_id"]})),
                     None => missing = Some(format!("there's no tab {index}")),
                 }
@@ -2393,7 +2531,11 @@ impl State {
                 }
             }
             _ => {
-                // Anything else may be a config action from init.lua.
+                // Anything else may be a config action from init.lua. Only
+                // Rex knows what it moves, so follow Rex for a moment.
+                if local_focus {
+                    self.follow_until.insert(s.clone(), Instant::now() + Duration::from_secs(2));
+                }
                 send(
                     "client.action",
                     json!({"action": name, "args": args, "origin": "palette", "session_id": s, "block_id": focused}),
@@ -2406,6 +2548,7 @@ impl State {
         // Awaited together, so their timeouts run side by side rather than
         // adding up; the first in request order that failed is reported.
         let mut failed = None;
+        let mut created = None;
         let waiting: Vec<_> = ops.into_iter().map(tokio::spawn).collect();
         for task in waiting {
             match task.await {
@@ -2415,7 +2558,11 @@ impl State {
                 Err(_) => {
                     failed.get_or_insert(rex_client::Error::Closed);
                 }
-                Ok(Ok(_)) => {}
+                Ok(Ok(reply)) => {
+                    if let Some(b) = reply["block_ids"][0].as_str() {
+                        created.get_or_insert_with(|| b.to_string());
+                    }
+                }
             }
         }
         if let Some(e) = failed {
@@ -2423,6 +2570,25 @@ impl State {
         }
         if let Some(what) = missing {
             return Err(rex_client::Error::Protocol(what));
+        }
+        if local_focus {
+            let pane = match then {
+                Then::Created => created,
+                Then::Pane(b) => Some(b),
+                Then::Tab(w) => {
+                    self.show_tab_locally(&s, &w);
+                    None
+                }
+                Then::Adopt => {
+                    self.adopt_focus(&s).await?;
+                    None
+                }
+                Then::Stay => None,
+            };
+            if let Some(pane) = pane {
+                self.refresh_view(&s).await;
+                self.focus_locally(&s, &pane);
+            }
         }
         if AUTOBALANCE_SPLITS.load(std::sync::atomic::Ordering::SeqCst)
             && (name.starts_with("pane.split") || matches!(name.as_str(), "pane.close" | "client.close"))

@@ -953,6 +953,7 @@ impl State {
             server_focus: HashMap::new(),
             server_active: HashMap::new(),
             follow_until: HashMap::new(),
+            moved: None,
             inbox,
             opened,
         }
@@ -1852,5 +1853,231 @@ impl Hub {
             .collect();
         let hosts = QString::from(&Value::Array(hosts).to_string());
         let _ = self.qt.queue(move |ws| ws.set_hosts_json(hosts));
+    }
+}
+
+/// Focus against a real Rex server. Ignored unless asked for, since they need
+/// one: `scripts/test-live.sh` starts a private server and runs them.
+#[cfg(test)]
+mod live {
+    use super::super::{PANE_AREA, layer_of, window_of};
+    use super::*;
+
+    struct Client {
+        state: State,
+        events: mpsc::UnboundedReceiver<Event>,
+        _inbox: mpsc::UnboundedReceiver<HostInput>,
+    }
+
+    impl Client {
+        async fn connect() -> Client {
+            *PANE_AREA.lock().unwrap() = (400.0, 200.0);
+            let endpoint = Endpoint::Unix(std::env::var("LIVE_SOCK").expect("LIVE_SOCK").into());
+            let info = ClientInfo {
+                kind: "app".into(),
+                platform: "linux".into(),
+                name: "live-test".into(),
+                version: "0".into(),
+                label: None,
+            };
+            let (control, welcome, events) = Control::connect(&endpoint, info).await.unwrap();
+            let listed = control.call("session.list", json!({})).await.unwrap();
+            let ids: Vec<Value> =
+                listed["sessions"].as_array().into_iter().flatten().map(|s| s["session_id"].clone()).collect();
+            let mut boot = control
+                .call("session.bootstrap", json!({"event_scope": "session", "attach_session_ids": ids}))
+                .await
+                .unwrap();
+            boot["rex_community_client_id"] = welcome.client.unwrap()["id"].clone();
+            let (tx, inbox) = mpsc::unbounded_channel();
+            // No terminal streams: there's no Qt here to feed.
+            let opened = SharedOpened::default();
+            opened.lock().unwrap().torn_down = true;
+            let mut state = State::new(control.clone(), endpoint.clone(), true, tx, opened);
+            state.rebind(control, endpoint, &boot);
+            Client { state, events, _inbox: inbox }
+        }
+
+        /// Two clients on one session with `tabs` tabs, the first showing.
+        async fn pair(tabs: usize) -> (Client, Client, Vec<String>) {
+            let mut a = Client::connect().await;
+            a.state.new_session(Some("live")).await.unwrap();
+            for _ in 1..tabs {
+                a.act("client.tab.new").await;
+            }
+            let ids: Vec<String> = a.state.view()["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|w| w["window_id"].as_str().unwrap().to_string())
+                .collect();
+            a.show(&ids[0]).await;
+            let mut b = Client::connect().await;
+            b.state.current = a.state.current.clone();
+            b.settle().await;
+            (a, b, ids)
+        }
+
+        async fn settle(&mut self) {
+            let until = tokio::time::Instant::now() + Duration::from_millis(250);
+            while let Ok(Some(e)) = tokio::time::timeout_at(until, self.events.recv()).await {
+                self.state.handle_event(e).await;
+            }
+        }
+        async fn run(&mut self, cmd: Command) {
+            self.state.handle_command(cmd).await.unwrap();
+            self.settle().await;
+        }
+        async fn act(&mut self, name: &str) {
+            self.run(Command::Action(name.into(), json!({}))).await;
+        }
+        async fn show(&mut self, tab: &str) {
+            self.run(Command::FocusWindow(String::new(), tab.into())).await;
+        }
+        async fn click(&mut self, pane: &str) {
+            self.run(Command::FocusBlock(pane.into())).await;
+        }
+        /// As a client without per-client focus would.
+        async fn raw(&self, method: &str, mut args: Value) {
+            args["session_id"] = json!(self.state.current);
+            self.state.control.call(method, args).await.unwrap();
+        }
+        fn tab(&self) -> String {
+            self.state.view()["active_window_id"].as_str().unwrap_or_default().to_string()
+        }
+        fn pane(&self) -> String {
+            self.state.focused_block_in(&self.state.current).unwrap_or_default()
+        }
+        async fn text(&self, pane: &str) -> String {
+            let args = json!({"session_id": self.state.current, "block_id": pane, "args": {"format": "text"}});
+            self.state.control.call("com.superlogical.terminal.format", args).await.unwrap().to_string()
+        }
+        async fn done(self) {
+            self.raw("session.destroy", json!({})).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a Rex server; run scripts/test-live.sh"]
+    async fn tabs_move_from_our_own() {
+        let (mut a, mut b, t) = Client::pair(4).await;
+        b.show(&t[2]).await;
+        a.settle().await;
+        assert_eq!(a.tab(), t[0], "another client's tab isn't ours");
+        a.run(Command::Action("client.tab.goto".into(), json!({"index": 3}))).await;
+        assert_eq!(a.tab(), t[2], "goto the tab another client is on");
+        a.show(&t[0]).await;
+        b.show(&t[2]).await;
+        a.settle().await;
+        a.act("client.tab.next").await;
+        assert_eq!(a.tab(), t[1]);
+        b.show(&t[3]).await;
+        a.settle().await;
+        a.act("client.tab.previous").await;
+        assert_eq!(a.tab(), t[0]);
+        a.act("client.tab.previous").await;
+        assert_eq!(a.tab(), t[3], "wraps");
+        assert_eq!(b.tab(), t[3]);
+        a.done().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a Rex server; run scripts/test-live.sh"]
+    async fn panes_move_from_our_own() {
+        let (mut a, mut b, _) = Client::pair(1).await;
+        let p0 = a.pane();
+        a.act("pane.split.right").await;
+        let p1 = a.pane();
+        a.act("pane.split.right").await;
+        let p2 = a.pane();
+        assert!(p0 != p1 && p1 != p2 && p0 != p2);
+        b.settle().await;
+        b.click(&p2).await;
+        a.click(&p0).await;
+        a.act("pane.focus_next").await;
+        assert_eq!(a.pane(), p1);
+        b.raw("session.focus_block", json!({"block_id": p2})).await;
+        a.settle().await;
+        assert_eq!(a.pane(), p1, "right after our action, someone else's move isn't ours");
+        a.act("pane.focus_previous").await;
+        assert_eq!(a.pane(), p0);
+        b.raw("session.focus_block", json!({"block_id": p2})).await;
+        a.act("pane.focus.right").await;
+        assert_eq!(a.pane(), p1);
+        a.click(&p2).await;
+        b.raw("session.focus_block", json!({"block_id": p0})).await;
+        a.act("pane.focus.right").await;
+        assert_eq!(a.pane(), p2, "nothing further right");
+        a.done().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a Rex server; run scripts/test-live.sh"]
+    async fn undo_close_shows_what_came_back() {
+        let (mut a, _b, t) = Client::pair(3).await;
+        a.show(&t[2]).await;
+        a.act("client.tab.close").await;
+        a.show(&t[0]).await;
+        a.act("client.undo_close").await;
+        assert_eq!(a.tab(), t[2]);
+        a.done().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a Rex server; run scripts/test-live.sh"]
+    async fn focus_stays_on_a_pane_in_sight() {
+        let (mut a, b, t) = Client::pair(1).await;
+        let p0 = a.pane();
+        a.act("pane.split.right").await;
+        let p1 = a.pane();
+        // Behind someone else's zoom, and back when it ends.
+        b.raw("session.zoom_block", json!({"block_id": p0, "zoom": true})).await;
+        a.settle().await;
+        assert_eq!(a.pane(), p0);
+        b.raw("session.zoom_block", json!({"block_id": p0, "zoom": false})).await;
+        a.settle().await;
+        assert_eq!(a.pane(), p1);
+        // Minimized by someone else: gone for good.
+        a.act("pane.new_floating").await;
+        let f = a.pane();
+        assert_ne!(f, p1);
+        let layer = layer_of(a.state.view(), &f).unwrap().1["layer_id"].clone();
+        b.raw("session.set_layer_state", json!({"layer_id": layer, "state": "minimized"})).await;
+        a.settle().await;
+        assert_ne!(a.pane(), f);
+        a.click(&p1).await;
+        b.raw("session.set_layer_state", json!({"layer_id": layer, "state": "normal"})).await;
+        a.settle().await;
+        assert_eq!(a.pane(), p1);
+        // The taskbar chip brings it back, and types into it.
+        a.click(&f).await;
+        a.act("pane.minimize_floating").await;
+        assert_ne!(a.pane(), f);
+        a.click(&f).await;
+        assert_eq!(a.pane(), f);
+        assert_ne!(window_of(a.state.view(), &t[0]).unwrap()["layers"][1]["state"], "minimized");
+        a.done().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a Rex server; run scripts/test-live.sh"]
+    async fn typing_follows_a_split() {
+        let (mut a, _b, _) = Client::pair(1).await;
+        let old = a.pane();
+        // The window hasn't shown the new panes yet, so keys name the first.
+        for n in 0..2 {
+            a.state.handle_command(Command::Action("pane.split.right".into(), json!({}))).await.unwrap();
+            a.state.handle_command(Command::Write(old.clone(), format!("MARK{n}"))).await.unwrap();
+        }
+        let new = a.pane();
+        // Clicking the old pane means the old pane.
+        a.state.handle_command(Command::FocusBlock(old.clone())).await.unwrap();
+        a.state.handle_command(Command::Write(old.clone(), "BACK".into())).await.unwrap();
+        a.settle().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (old_text, new_text) = (a.text(&old).await, a.text(&new).await);
+        assert!(new_text.contains("MARK1") && !new_text.contains("BACK"), "{new_text}");
+        assert!(old_text.contains("BACK") && !old_text.contains("MARK"), "{old_text}");
+        a.done().await;
     }
 }

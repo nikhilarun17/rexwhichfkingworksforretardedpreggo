@@ -1186,8 +1186,8 @@ Item {
                                 Nav.run("pane.close", { block_id: chip.modelData.blockId });
                                 return;
                             }
-                            Workspace.call("session.set_layer_state", JSON.stringify({ session_id: Workspace.sessionId,
-                                layer_id: chip.modelData.layerId, state: "normal", focus: true }));
+                            // Restores it, and moves this client's own focus there.
+                            Workspace.focusBlock(chip.modelData.blockId);
                         }
                     }
                 }
