@@ -826,6 +826,9 @@ struct State {
     /// Focus kept by this client alone (see `local_focus_enabled`): each
     /// tab's focused pane, and each session's active tab.
     local_focus: HashMap<String, String>,
+    /// The panes we had focused in each tab, latest last: where focus goes
+    /// back to when a pane closes.
+    recent: HashMap<String, Vec<String>>,
     local_active: HashMap<String, String>,
     /// What Rex said last, to tell its changes apart from repeats.
     server_focus: HashMap<String, String>,
@@ -1320,12 +1323,25 @@ impl State {
         if let Some(srv) = view["active_window_id"].as_str().map(str::to_string) {
             let changed = self.server_active.get(session) != Some(&srv);
             self.server_active.insert(session.to_string(), srv.clone());
-            match self.local_active.get(session).filter(|w| tabs.contains(*w)).cloned() {
-                Some(w) if !(following && changed) => view["active_window_id"] = json!(w),
-                _ => {
-                    self.local_active.insert(session.to_string(), srv);
+            let ours = self.local_active.get(session).filter(|_| !(following && changed)).cloned();
+            // Ours closed: the next tab, or the one before if it was last.
+            // Never wherever someone else happens to be.
+            let tab = ours.and_then(|w| {
+                if tabs.contains(&w) {
+                    return Some(w);
                 }
-            }
+                let old: Vec<&str> = self.views.get(session)?["windows"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|x| x["window_id"].as_str())
+                    .collect();
+                let at = old.iter().position(|x| *x == w)?;
+                let left = |x: &&&str| tabs.iter().any(|t| t == **x);
+                old[at..].iter().find(left).or_else(|| old[..at].iter().rev().find(left)).map(|x| x.to_string())
+            });
+            let tab = tab.unwrap_or(srv);
+            view["active_window_id"] = json!(tab);
+            self.local_active.insert(session.to_string(), tab);
         }
         for w in view["windows"].as_array_mut().into_iter().flatten() {
             let Some(id) = w["window_id"].as_str().map(str::to_string) else { continue };
@@ -1340,8 +1356,19 @@ impl State {
                 w["focused_block_id"] = json!(b);
                 continue;
             }
-            let shown = srv
-                .filter(|b| pane_shows(w, b))
+            // Ours closed or can't be seen: the pane we were in before it, else
+            // one beside it. Rex's focus may be where someone else is typing.
+            let own = self.local_focus.get(&id).filter(|_| !(following && changed)).and_then(|gone| {
+                let before = self.recent.get(&id).into_iter().flatten().rev().find(|b| pane_shows(w, b));
+                before.cloned().or_else(|| {
+                    let old = window_block_ids(&window_of(self.views.get(session)?, &id)?);
+                    let at = old.iter().position(|b| b == gone)?;
+                    let seen = |b: &&String| pane_shows(w, b);
+                    old[..at].iter().rev().find(seen).or_else(|| old[at..].iter().find(seen)).cloned()
+                })
+            });
+            let shown = own
+                .or(srv.filter(|b| pane_shows(w, b)))
                 .or_else(|| panes.iter().find(|b| pane_shows(w, b)).cloned());
             // Only behind someone's zoom: ours again once that ends.
             let minimized = |b: &String| {
@@ -1356,15 +1383,24 @@ impl State {
             }
             match shown {
                 _ if keep => {}
-                Some(b) => {
-                    self.local_focus.insert(id, b);
-                }
+                Some(b) => self.set_local_focus(id, b),
                 None => {
                     self.local_focus.remove(&id);
                 }
             }
         }
         view
+    }
+
+    fn set_local_focus(&mut self, tab: String, block: String) {
+        let recent = self.recent.entry(tab.clone()).or_default();
+        recent.retain(|b| *b != block);
+        recent.push(block.clone());
+        // Enough to walk back through; closed panes age out.
+        if recent.len() > 32 {
+            recent.remove(0);
+        }
+        self.local_focus.insert(tab, block);
     }
 
     /// Focus a pane for this client only: its tab becomes our active one.
@@ -1385,7 +1421,7 @@ impl State {
         if self.server_active.get(session) != Some(&tab) {
             self.control.send("session.focus_window", json!({"session_id": session, "window_id": tab}));
         }
-        self.local_focus.insert(tab.clone(), block.to_string());
+        self.set_local_focus(tab.clone(), block.to_string());
         self.local_active.insert(session.to_string(), tab);
         if session == self.current {
             self.publish_view();
@@ -1425,7 +1461,11 @@ impl State {
     /// just moved focus to, while the window may still show the old one.
     fn input_target(&mut self, block: String) -> String {
         if let Some((from, to, at)) = &self.moved {
-            if at.elapsed() < Duration::from_secs(1) && from.contains(&block) {
+            // Only while it still has focus: it may have closed since.
+            if at.elapsed() < Duration::from_secs(1)
+                && from.contains(&block)
+                && self.focused_block_in(&self.current).as_deref() == Some(to)
+            {
                 return to.clone();
             }
             // The window caught up, or something else has the keyboard.
@@ -1708,7 +1748,17 @@ impl State {
             Command::FocusBlock(block) => {
                 self.moved = None;
                 let s = session_of(self, &block);
-                if let Some((_, layer)) = self.views.get(&s).and_then(|v| layer_of(v, &block))
+                let place = self.views.get(&s).and_then(|v| layer_of(v, &block));
+                if let Some((window, layer)) = &place
+                    && local_focus_enabled()
+                    && layer["state"] != "minimized"
+                    && !pane_shows(window, &block)
+                {
+                    // Behind a zoom: Rex ends it when focus moves there.
+                    self.control.call("session.focus_block", json!({"session_id": s, "block_id": block})).await?;
+                    self.refresh_view(&s).await;
+                }
+                if let Some((_, layer)) = place
                     && layer["kind"] != "tiled"
                     && layer["state"] == "minimized"
                 {
@@ -2583,7 +2633,14 @@ impl State {
                     self.adopt_focus(&s).await?;
                     None
                 }
-                Then::Stay => None,
+                Then::Stay => {
+                    // Ours may have just gone: settle where focus is before
+                    // any key that follows.
+                    if name.contains("close") || name.starts_with("pane.minimize") {
+                        self.refresh_view(&s).await;
+                    }
+                    None
+                }
             };
             if let Some(pane) = pane {
                 self.refresh_view(&s).await;

@@ -949,6 +949,7 @@ impl State {
             theme: None,
             known: HashSet::new(),
             local_focus: HashMap::new(),
+            recent: HashMap::new(),
             local_active: HashMap::new(),
             server_focus: HashMap::new(),
             server_active: HashMap::new(),
@@ -2056,6 +2057,76 @@ mod live {
         a.click(&f).await;
         assert_eq!(a.pane(), f);
         assert_ne!(window_of(a.state.view(), &t[0]).unwrap()["layers"][1]["state"], "minimized");
+        a.done().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a Rex server; run scripts/test-live.sh"]
+    async fn closing_ours_never_lands_on_theirs() {
+        let (mut a, mut b, t) = Client::pair(4).await;
+        let mut panes = vec![a.pane()];
+        for _ in 0..3 {
+            a.act("pane.split.right").await;
+            panes.push(a.pane());
+        }
+        b.settle().await;
+        // Back to the pane we were in before, whoever is elsewhere.
+        a.click(&panes[2]).await;
+        a.click(&panes[1]).await;
+        b.click(&panes[0]).await;
+        b.raw("session.focus_block", json!({"block_id": panes[0]})).await;
+        a.settle().await;
+        a.act("pane.close").await;
+        assert_eq!(a.pane(), panes[2]);
+        b.raw("session.focus_block", json!({"block_id": panes[0]})).await;
+        a.act("pane.close").await;
+        assert_eq!(a.pane(), panes[3]);
+        // Tabs: the next one, or the one before the last.
+        a.show(&t[1]).await;
+        b.show(&t[3]).await;
+        a.settle().await;
+        a.act("client.tab.close").await;
+        assert_eq!(a.tab(), t[2]);
+        b.show(&t[0]).await;
+        a.show(&t[3]).await;
+        b.show(&t[0]).await;
+        a.settle().await;
+        a.act("client.tab.close").await;
+        assert_eq!(a.tab(), t[2]);
+        a.done().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a Rex server; run scripts/test-live.sh"]
+    async fn focusing_a_pane_behind_a_zoom_shows_it() {
+        let (mut a, _b, _) = Client::pair(1).await;
+        let p0 = a.pane();
+        a.act("pane.split.right").await;
+        a.act("pane.zoom").await;
+        a.click(&p0).await;
+        assert_eq!(a.pane(), p0);
+        let window = window_of(a.state.view(), &a.tab()).unwrap();
+        assert!(super::super::pane_shows(&window, &p0));
+        a.done().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a Rex server; run scripts/test-live.sh"]
+    async fn typing_comes_back_when_the_new_pane_goes() {
+        let (mut a, _b, _) = Client::pair(1).await;
+        let old = a.pane();
+        for (n, (open, shut)) in
+            [("pane.split.right", "pane.close"), ("pane.new_floating", "pane.minimize_floating")].iter().enumerate()
+        {
+            for name in [open, shut] {
+                a.state.handle_command(Command::Action(name.to_string(), json!({}))).await.unwrap();
+            }
+            a.state.handle_command(Command::Write(old.clone(), format!("MARK{n}"))).await.unwrap();
+        }
+        a.settle().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let text = a.text(&old).await;
+        assert!(text.contains("MARK0MARK1"), "{text}");
         a.done().await;
     }
 
