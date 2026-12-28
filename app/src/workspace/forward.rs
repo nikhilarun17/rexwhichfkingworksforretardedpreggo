@@ -278,9 +278,9 @@ impl Forwards {
                     // are readable by anyone on this computer for as long as
                     // the forward runs. The full URL stays here.
                     #[cfg(test)]
-                    let child = spawn(inner.program.as_deref().unwrap_or("rex".as_ref()), server, session, &target)?;
+                    let child = spawn(inner.program.as_deref().unwrap_or(&rex_client::local_rex_program()), server, session, &target)?;
                     #[cfg(not(test))]
-                    let child = spawn("rex".as_ref(), server, session, &target)?;
+                    let child = spawn(&rex_client::local_rex_program(), server, session, &target)?;
                     let (tx, rx) = watch::channel(Phase::Starting);
                     let (stop, stopped) = oneshot::channel();
                     inner.by_target.insert(target.clone(), Entry { id, phase: rx.clone(), _stop: stop });
