@@ -287,18 +287,22 @@ void TerminalCore::writeVt(const char *data, size_t len)
         if (start > pos)
             vtWrite(buf.constData() + pos, static_cast<size_t>(start - pos));
 
-        const qsizetype end = buf.indexOf(kSt, start + kApcStart.size());
+        // Decided by the nonce, not by the terminator: a program may never
+        // send one, and output held until it came would freeze the pane.
+        const qsizetype body = start + kApcStart.size();
+        const QByteArray nonce = m_nonceText + ';';
+        const QByteArray head = buf.mid(body, nonce.size());
+        if (!nonce.startsWith(head)) {
+            vtWrite(buf.constData() + start, static_cast<size_t>(kApcStart.size()));
+            pos = body;
+            continue;
+        }
+        const qsizetype end = head.size() < nonce.size() ? -1 : buf.indexOf(kSt, body + nonce.size());
         if (end < 0) {
             m_carry = buf.mid(start);
             return;
         }
-        const QByteArray body = buf.mid(start + kApcStart.size(), end - start - kApcStart.size());
-        const qsizetype semi = body.indexOf(';');
-        if (semi > 0 && body.left(semi) == m_nonceText) {
-            handleRexMessage(body.mid(semi + 1));
-        } else {
-            vtWrite(buf.constData() + start, static_cast<size_t>(end + kSt.size() - start));
-        }
+        handleRexMessage(buf.mid(body + nonce.size(), end - body - nonce.size()));
         pos = end + kSt.size();
     }
 }
