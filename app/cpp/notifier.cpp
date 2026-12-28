@@ -103,6 +103,7 @@ void Notifier::queryCapabilities()
         if (!reply.isError()) {
             m_capsKnown = true;
             m_supportsActions = reply.value().contains(QStringLiteral("actions"));
+            m_bodyMarkup = reply.value().contains(QStringLiteral("body-markup"));
         }
     });
 }
@@ -162,7 +163,8 @@ void Notifier::send(const QString &title, const QString &body, const QString &se
         << replacesId
         << icon
         << (title.isEmpty() ? QStringLiteral("Rex Community") : title)
-        << body
+        // A program's text is never markup; servers that read it need it escaped.
+        << (m_bodyMarkup ? body.toHtmlEscaped() : body)
         << actions
         << hints
         << qint32(-1);

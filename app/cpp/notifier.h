@@ -85,6 +85,7 @@ private:
     bool m_capsKnown = false;
     bool m_capsQueryInFlight = false;
     bool m_supportsActions = true;
+    bool m_bodyMarkup = true; // most servers; until GetCapabilities says
     QHash<QString, Slot> m_slots;   // by tab
     QHash<uint, Pending> m_pending; // by notification id
     QList<uint> m_order;            // notification ids, oldest first

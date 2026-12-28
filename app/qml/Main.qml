@@ -1381,11 +1381,14 @@ Window {
                 x: 18; y: 16; width: parent.width - 36; spacing: 12
                 Text {
                     text: "Open " + root.pendingExternalScheme + ":// link?"
+                    textFormat: Text.PlainText
                     color: Style.t.text; font.family: Style.uiFont; font.pixelSize: 15; font.weight: Font.DemiBold
                 }
                 Text {
                     width: parent.width; wrapMode: Text.WrapAnywhere
                     text: root.pendingExternalLink
+                    // The link as it is: markup in it could hide where it goes.
+                    textFormat: Text.PlainText
                     color: Style.t.textSecondary; font.family: Style.monoFont; font.pixelSize: 12
                 }
                 Row {
